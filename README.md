@@ -16,15 +16,24 @@ Restart ComfyUI. The repository directory is the custom node package; no additio
 
 This is the initial package scaffold. It loads without adding nodes yet. The planned nodes and session workflow are not implemented.
 
-## Planned modules
+## Planned nodes
 
-| Area | Scope |
+| Node | Purpose |
 | --- | --- |
-| Session | Persistent generation sessions, continuation context, segment history, undo/redo and alternative takes |
-| Video | Disk-backed video conversion and incremental I/O using standard ComfyUI VIDEO values |
-| RelayVSR | Keyframe conditioning and streaming decode |
-| Post-processing | Memory-efficient video filters |
-| Frontend | Session management and preview controls |
+| Video Session Context | Retrieve the active session's continuation frames and audio |
+| Video Session Append | Append a newly generated segment to the active session |
+| Video Session Output | Return the accumulated sequence as a disk-backed `VIDEO` |
+| Image Batch to Disk Video | Convert an `IMAGE` batch to a disk-backed `VIDEO` |
+| RelayVSR Video Conditioning | Extract source keyframes and prepare conditioning and latents |
+| RelayVSR Streaming Decode | Decode RelayVSR latents with incremental source-frame reads and disk-backed output |
+| Video Film Grain | Apply film grain incrementally to a video |
+
+## Planned frontend features
+
+- Persistent active session selection.
+- New and open session actions.
+- Undo, redo, and alternative takes.
+- Branching segment history and video previews.
 
 The session workflow will generate and store native-resolution segments independently of final rendering. Final rendering will consume the completed sequence, optionally run RelayVSR and film grain, and use ComfyUI's native video export.
 

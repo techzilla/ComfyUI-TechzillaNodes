@@ -1,0 +1,2 @@
+# No additional dependencies for the initial scaffold.
+# Install future dependencies in the Python environment used by ComfyUI.

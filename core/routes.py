@@ -7,7 +7,7 @@ import threading
 
 from aiohttp import web
 
-from .session_store import get_store
+from .session_store import SessionConflict, get_store
 from .video_io import audio_for_video, iter_frames, timeline_video, video_info, write_video
 
 _PREVIEW_LOCK = threading.Lock()
@@ -16,6 +16,23 @@ _registered = False
 
 def _state():
     return get_store().view()
+
+
+def _delete_session(store, session_id, expected_revision):
+    from server import PromptServer
+
+    queue = PromptServer.instance.prompt_queue
+    # ComfyUI 0.48.2 guards both enqueue and running-job transitions with this
+    # reentrant mutex. Hold it over the check and deletion, not just the check.
+    if not _PREVIEW_LOCK.acquire(blocking=False):
+        raise SessionConflict("A session preview is being generated; wait and try again.")
+    try:
+        with queue.mutex:
+            if queue.get_tasks_remaining():
+                raise SessionConflict("Wait for ComfyUI's running and queued jobs to finish before deleting a session.")
+            store.delete(session_id, expected_revision)
+    finally:
+        _PREVIEW_LOCK.release()
 
 
 def _action(data):
@@ -31,6 +48,8 @@ def _action(data):
         store.redo()
     elif action == "use_take":
         store.use_take(data["take_id"])
+    elif action == "delete":
+        _delete_session(store, data["session_id"], data["revision"])
     else:
         raise ValueError("Unknown session action")
     return store.view()
@@ -38,11 +57,11 @@ def _action(data):
 
 def _preview(session_id, take_id, whole):
     store = get_store()
-    session = store.load(session_id)
-    if take_id not in session["takes"]:
-        raise ValueError("Unknown take")
-    path = store.preview_path(session_id, take_id, whole)
     with _PREVIEW_LOCK:
+        session = store.load(session_id)
+        if take_id not in session["takes"]:
+            raise ValueError("Unknown take")
+        path = store.preview_path(session_id, take_id, whole)
         if not path.is_file():
             takes = (store.timeline(session, take_id, use_active=False) if whole
                      else [session["takes"][take_id]])
@@ -53,7 +72,7 @@ def _preview(session_id, take_id, whole):
 
 
 def _error(error):
-    status = 404 if isinstance(error, FileNotFoundError) else 400
+    status = 409 if isinstance(error, SessionConflict) else 404 if isinstance(error, FileNotFoundError) else 400
     return web.json_response({"error": str(error)}, status=status)
 
 

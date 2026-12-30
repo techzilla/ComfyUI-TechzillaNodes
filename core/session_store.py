@@ -8,12 +8,14 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 import uuid
 from typing import Any
 
 _ID = re.compile(r"[0-9a-f]{32}\Z")
+_DELETING = re.compile(r"\.deleting-[0-9a-f]{32}-[0-9a-f]{32}\Z")
 _LOCK = threading.RLock()
 
 
@@ -145,6 +147,59 @@ class SessionStore:
             _write_json(self.root / "active.json", {"session_id": session["id"]})
             return session
 
+    def _purge_deleted_directory(self, path: Path) -> bool:
+        # Only delete quarantined directories created by this store, never a
+        # symlink/junction or another file in the configured output directory.
+        if (_DELETING.fullmatch(path.name) is None or path.parent != self.root
+                or path.resolve() != self.root.resolve() / path.name):
+            return False
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            return not path.exists()
+        except OSError:
+            logging.getLogger(__name__).debug("Session file cleanup deferred: %s", path, exc_info=True)
+            return False
+        return True
+
+    def _retry_deleted(self) -> bool:
+        if not self.root.exists():
+            return True
+        complete = True
+        for path in self.root.iterdir():
+            if _DELETING.fullmatch(path.name) is not None and path.is_dir():
+                if not self._purge_deleted_directory(path):
+                    complete = False
+        return complete
+
+    def delete(self, session_id: str, expected_revision: int) -> None:
+        """Remove exactly the confirmed revision, retaining unrelated sessions.
+
+        Quarantine with a same-filesystem rename before removing files so an
+        interrupted or partially failed rmtree can never expose a damaged session.
+        """
+        with _LOCK:
+            directory = self._dir(session_id)
+            if directory.resolve() != self.root.resolve() / session_id:
+                raise ValueError("Refusing to delete a session outside the session store")
+            session = self.load(session_id)
+            if type(expected_revision) is not int or session["revision"] != expected_revision:
+                raise SessionConflict("Session changed since confirmation; refresh and try again.")
+            active_path = self.root / "active.json"
+            was_active = self.active_id() == session_id
+            quarantined = self.root / f".deleting-{session_id}-{_new_id()}"
+            if was_active:
+                # Clear first, so even a process crash cannot leave active.json
+                # pointing at a session whose directory has already been moved.
+                active_path.unlink()
+            try:
+                directory.rename(quarantined)
+            except OSError:
+                if was_active:
+                    _write_json(active_path, {"session_id": session_id})
+                raise
+            self._purge_deleted_directory(quarantined)
+
     @staticmethod
     def token(session: dict | None) -> str:
         if session is None:
@@ -264,9 +319,13 @@ class SessionStore:
 
     def view(self) -> dict:
         with _LOCK:
+            cleanup_complete = self._retry_deleted()
+            result = {"active": None, "sessions": self.list()}
+            if not cleanup_complete:
+                result["warning"] = "Session removed, but some files remain locked. Close previews and refresh to retry disk cleanup."
             session = self.active()
             if session is None:
-                return {"active": None, "sessions": self.list()}
+                return result
             state = copy.deepcopy(session)
             for take in state["takes"].values():
                 take["metadata"] = {"notes": take.get("metadata", {}).get("notes", "")}
@@ -274,7 +333,8 @@ class SessionStore:
             state["timeline"] = [take["id"] for take in timeline]
             state["frame_count"] = sum(take["frames"] for take in timeline)
             state["duration"] = state["frame_count"] / state["fps"]
-            return {"active": state, "sessions": self.list()}
+            result["active"] = state
+            return result
 
 
 def get_store() -> SessionStore:

@@ -2,6 +2,10 @@ import json
 import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 from core.session_store import SessionConflict, SessionStore
@@ -85,6 +89,64 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.store.select(first["id"])["name"], "Test session")
         self.assertNotEqual(first["id"], second["id"])
 
+    def test_delete_active_session_removes_all_takes_and_previews(self):
+        first, a = self.append()
+        second, b = self.append()
+        second = self.store.undo()
+        preview = self.store.preview_path(second["id"], a["id"], True)
+        preview.parent.mkdir()
+        preview.write_bytes(b"preview")
+        other = self.store.create("Keep this session")
+        self.store.select(second["id"])
+        exported = self.store.root / "export.mp4"
+        exported.write_bytes(b"render")
+        self.store.delete(second["id"], second["revision"])
+        self.assertFalse(self.store._dir(second["id"]).exists())
+        self.assertFalse((self.store.root / "active.json").exists())
+        self.assertIsNone(self.store.active())
+        self.assertEqual([item["id"] for item in self.store.list()], [other["id"]])
+        self.assertTrue(self.store._dir(other["id"]).is_dir())
+        self.assertEqual(exported.read_bytes(), b"render")
+        fresh = self.store.active(create=True)
+        self.assertNotIn(fresh["id"], [other["id"], second["id"]])
+        with self.assertRaises(SessionConflict):
+            self.store.snapshot_for_token(self.store.token(second))
+
+    def test_delete_inactive_keeps_current_selection(self):
+        other = self.store.create("Second")
+        self.store.delete(self.session["id"], self.session["revision"])
+        self.assertEqual(self.store.active_id(), other["id"])
+        self.assertFalse(self.store._dir(self.session["id"]).exists())
+
+    def test_delete_rejects_changed_revision_and_invalid_id(self):
+        current, _ = self.append()
+        with self.assertRaises(SessionConflict):
+            self.store.delete(current["id"], self.session["revision"])
+        with self.assertRaises(ValueError):
+            self.store.delete("../outside", current["revision"])
+        self.assertEqual(self.store.active_id(), current["id"])
+        self.assertTrue(self.store._dir(current["id"]).exists())
+
+    def test_delete_rename_failure_preserves_active_selection(self):
+        with patch.object(Path, "rename", side_effect=PermissionError("file locked")):
+            with self.assertRaises(PermissionError):
+                self.store.delete(self.session["id"], self.session["revision"])
+        self.assertEqual(self.store.active_id(), self.session["id"])
+        self.assertTrue(self.store._manifest(self.session["id"]).is_file())
+
+    def test_delete_retries_locked_files_without_exposing_partial_session(self):
+        with patch("core.session_store.shutil.rmtree", side_effect=PermissionError("file locked")):
+            self.store.delete(self.session["id"], self.session["revision"])
+            self.assertFalse(self.store._dir(self.session["id"]).exists())
+            self.assertIsNone(self.store.active())
+            view = self.store.view()
+            self.assertEqual(view["sessions"], [])
+            self.assertIn("warning", view)
+            self.assertEqual(len(list(self.store.root.glob(".deleting-*"))), 1)
+        view = self.store.view()
+        self.assertNotIn("warning", view)
+        self.assertFalse(list(self.store.root.glob(".deleting-*")))
+
     def test_resolution_locked_and_path_validated(self):
         session, take = self.append()
         pending = self.store.stage(session["id"])
@@ -95,6 +157,42 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.segment_path("../outside", take["id"])
         self.assertEqual(self.store.active()["head"], take["id"])
+
+
+class DeleteRouteTests(unittest.TestCase):
+    def setUp(self):
+        from core import routes
+        self.routes = routes
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = SessionStore(self.temp.name)
+        self.session = self.store.create("Delete me")
+        self.queue = SimpleNamespace(mutex=threading.RLock(), get_tasks_remaining=lambda: self.remaining)
+        self.remaining = 0
+        server = SimpleNamespace(PromptServer=SimpleNamespace(instance=SimpleNamespace(prompt_queue=self.queue)))
+        for patcher in (patch.dict(sys.modules, {"server": server}),
+                        patch.object(routes, "get_store", return_value=self.store)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.action = {"action": "delete", "session_id": self.session["id"], "revision": self.session["revision"]}
+
+    def test_delete_action_rejects_queued_or_running_work(self):
+        self.remaining = 1
+        with self.assertRaisesRegex(SessionConflict, "running and queued"):
+            self.routes._action(self.action)
+        self.assertEqual(self.store.active_id(), self.session["id"])
+        self.remaining = 0
+        result = self.routes._action(self.action)
+        self.assertIsNone(result["active"])
+        self.assertEqual(result["sessions"], [])
+
+    def test_delete_action_rejects_preview_generation(self):
+        with self.routes._PREVIEW_LOCK:
+            with self.assertRaisesRegex(SessionConflict, "preview"):
+                self.routes._action(self.action)
+        self.assertEqual(self.store.active_id(), self.session["id"])
+        self.routes._action(self.action)
+        self.assertIsNone(self.store.active())
 
 
 if __name__ == "__main__":

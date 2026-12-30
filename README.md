@@ -30,7 +30,7 @@ Find these nodes under **Techzilla** in ComfyUI.
 
 ## Video sessions
 
-Open the **Video Sessions** sidebar. Create or open a session once; the server remembers the selection. Queue the generation workflow to append the next segment. The active timeline is the accepted sequence; undo, redo and selecting alternative takes change the timeline without deleting any generated files. Individual takes and the accumulated timeline can be previewed as on-demand MP4s.
+Open the **Video Sessions** sidebar. Create or open a session once; the server remembers the selection. Queue the generation workflow to append the next segment. The active timeline is the accepted sequence; undo, redo and selecting alternative takes change the timeline without deleting any generated files. Individual takes and the accumulated timeline can be previewed as on-demand MP4s. Select a session and use **Delete session** to permanently remove its segments, alternate takes, undo history and previews. Confirm the deletion first. Exported videos are kept. If you delete the active session, no other session is selected automatically. Deletion requires an idle ComfyUI queue and no preview generation; if a file is still locked, the removed session is hidden and disk cleanup is retried on refresh.
 
 The intended operation is two workflows:
 
@@ -65,7 +65,7 @@ Session masters are immutable FFV1 RGB16 (no chroma subsampling), with uncompres
 - For existing native file videos, the reader uses ComfyUI's incremental decoder where available. It recognizes the proposed `decode_chunked()` API when present; until it lands, an internal compatibility path is used for current native file videos.
 - Session rendering stores the sparse RelayVSR keyframes and latent tensor in memory; diffusion sampling of extremely long videos is not chunked. The output decoder and grain do not allocate a complete upscaled frame tensor.
 - The initial H3 `IMAGE` output is still materialized. Session generation bounds that allocation by segment duration.
-- The session is single-server/global, not a multi-user project manager. Sessions have no automatic deletion policy; long FFV1 masters and saved alternatives may consume substantial disk space.
+- The session is single-server/global, not a multi-user project manager. Sessions are retained until explicitly deleted; long FFV1 masters and saved alternatives may consume substantial disk space.
 - RGB SDR input is supported. Alpha, HDR, and mixed-rate arbitrary video lists are not supported. The initial film-grain filter and fading join-luminance correction are independent implementations, not exact Lokken replacements.
 - The included tests exercise actual PyAV FFV1 and PCM I/O, timeline operations, and RelayFlash window ordering with a synthetic decoder. Full ComfyUI frontend integration and released RelayVSR CUDA checkpoint parity remain to be validated on a target installation.
 

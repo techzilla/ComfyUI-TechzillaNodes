@@ -19,6 +19,7 @@ const css = `
 .tz-session .tz-active { border-color:var(--primary-color,#4f9e77); }
 .tz-session video { width:100%; max-height:310px; background:#111; border-radius:6px; }
 .tz-session .tz-error { color:#f18e8e; overflow-wrap:anywhere; }
+.tz-session .tz-danger { color:#f18e8e; border-color:#b65b5b; }
 `;
 
 function element(tag, text = "", cls = "") {
@@ -68,7 +69,7 @@ function makePanel(container) {
             const updated = await request("/state");
             if (!alive || version !== requestVersion) return;
             state = updated;
-            error = "";
+            error = updated.warning || "";
         } catch (e) {
             if (!alive || version !== requestVersion) return;
             error = e.message;
@@ -84,6 +85,7 @@ function makePanel(container) {
         render();
         try {
             state = await request("/action", data);
+            error = state.warning || "";
             preview = null;
         } catch (e) { error = e.message; }
         finally {
@@ -91,6 +93,19 @@ function makePanel(container) {
             if (alive) render();
             if (refreshPending) { refreshPending = false; void load(); }
         }
+    }
+
+    function deleteSession(session) {
+        if (!window.confirm(`Permanently delete "${session.name}"?\n\nAll segments, alternate takes, undo history and previews will be removed. Exported videos will be kept. This cannot be undone.`)) return;
+        // Release the preview's file before requesting deletion, especially on Windows.
+        const player = root.querySelector("video");
+        if (player) {
+            player.pause();
+            player.removeAttribute("src");
+            player.load();
+        }
+        preview = null;
+        void mutate({ action: "delete", session_id: session.id, revision: session.revision });
     }
 
     function showPreview(takeId, timeline = false) {
@@ -149,6 +164,9 @@ function makePanel(container) {
             button("Preview timeline", () => showPreview(session.head, true), !session.head),
             button("Refresh", load),
         ));
+        const deleteButton = button("Delete session", () => deleteSession(session));
+        deleteButton.classList.add("tz-danger");
+        root.append(deleteButton);
         if (preview) {
             root.append(element("h4", preview.title));
             // Preserve the player across status refreshes when its source did not change.

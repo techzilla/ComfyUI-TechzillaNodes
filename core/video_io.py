@@ -5,9 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+import atexit
 import contextlib
+import logging
 import math
+import threading
 import uuid
+import weakref
 
 import numpy as np
 
@@ -43,7 +47,7 @@ def _api():
 
 
 def file_video(path: str | Path, info: VideoInfo):
-    video = _api().VideoFromFile(str(path))
+    video = _api().VideoFromFile(path if isinstance(path, str) else str(path))
     # Native objects retain normal VIDEO semantics. The hints avoid rescanning
     # files we have just written and select their exact RGB16 read path.
     video._techzilla_info = info
@@ -67,12 +71,77 @@ def timeline_video(session: dict, store, takes: list[dict] | None = None):
     return _api().VideoFromList(videos, complete_audio=joint_audio)
 
 
+# Keep only paths which could not be unlinked (e.g. a Windows file handle is
+# temporarily open). Never scan or delete arbitrary files in the temp directory.
+_pending_temp_cleanup: set[Path] = set()
+_temp_cleanup_lock = threading.Lock()
+
+
+def _delete_temp_video(path: Path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        with _temp_cleanup_lock:
+            _pending_temp_cleanup.add(path)
+        logging.getLogger(__name__).debug("Temporary video cleanup deferred: %s", path, exc_info=True)
+
+
+def _retry_temp_cleanup():
+    with _temp_cleanup_lock:
+        pending = tuple(_pending_temp_cleanup)
+        _pending_temp_cleanup.clear()
+    for path in pending:
+        _delete_temp_video(path)
+
+
+# Give deferred deletions another opportunity during orderly shutdown.
+# weakref.finalize also runs remaining live-source callbacks on exit.
+atexit.register(_retry_temp_cleanup)
+
+
+class _TemporaryVideoSource(str):
+    """A native file-path string whose final reference owns the temporary file.
+
+    VideoFromFile retains its source string. Native trimmed/cropped views reuse
+    that same source, so deleting the original VIDEO cannot invalidate a view.
+    A plain str copied out by a third-party node does not carry this ownership.
+    """
+
+    def __new__(cls, path: Path):
+        source = super().__new__(cls, str(path))
+        # The callback must not hold a reference to source itself.
+        source._cleanup = weakref.finalize(source, _delete_temp_video, Path(path))
+        return source
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
 def temp_video_path() -> Path:
     import folder_paths
 
     directory = Path(folder_paths.get_temp_directory()) / "techzilla"
     directory.mkdir(parents=True, exist_ok=True)
-    return directory / f"{uuid.uuid4().hex}.mkv"
+    return (directory / f"{uuid.uuid4().hex}.mkv").absolute()
+
+
+def write_temp_video(frames, info: VideoInfo, audio=None):
+    """Encode an owned temporary VIDEO; cached native references keep it alive."""
+    _retry_temp_cleanup()
+    path = temp_video_path()
+    source = _TemporaryVideoSource(path)
+    try:
+        write_video(path, frames, info, audio)
+        video = file_video(source, info)
+        if video.get_stream_source() is not source:
+            raise RuntimeError("Native VideoFromFile did not preserve its managed source path")
+        return video
+    except BaseException:
+        source._cleanup()
+        raise
 
 
 def _torch():

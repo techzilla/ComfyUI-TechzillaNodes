@@ -4,7 +4,7 @@ from contextlib import nullcontext
 
 from ..core.relay import keyframe_images, relay_frames
 from ..core.video_io import (
-    VideoInfo, audio_for_video, file_video, iter_frames, temp_video_path, video_info, write_video,
+    VideoInfo, audio_for_video, iter_frames, video_info, write_temp_video,
 )
 
 
@@ -82,7 +82,6 @@ class RelayVSRStreamingDecode:
             info.width * decoder.upscale_factor, info.height * decoder.upscale_factor, info.frames, info.fps
         )
         audio = audio_for_video(video, info)
-        path = temp_video_path()
         try:
             import comfy.model_prefetch
             pause = comfy.model_prefetch.pause_malloc_graph
@@ -99,5 +98,5 @@ class RelayVSRStreamingDecode:
             latent = latent.to(device=vae.device, dtype=vae.vae_dtype)
             frames = relay_frames(decoder, latent, iter_frames(video), info, indices, detail,
                                   vae.vae_output_dtype(), comfy.utils.ProgressBar(info.frames))
-            write_video(path, frames, output_info, audio)
-        return (file_video(path, output_info),)
+            video = write_temp_video(frames, output_info, audio)
+        return (video,)

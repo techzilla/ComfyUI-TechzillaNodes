@@ -2,6 +2,8 @@ from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import copy
+import gc
 import unittest
 from unittest.mock import patch
 
@@ -23,6 +25,13 @@ class FileVideo:
     def get_stream_source(self):
         return self.path
 
+    def as_trimmed(self):
+        # The native implementation constructs another VideoFromFile from the same source.
+        return FileVideo(self.get_stream_source())
+
+    def as_cropped(self):
+        return FileVideo(self.get_stream_source())
+
     def get_active_trim_window(self):
         return 0.0, 0.0
 
@@ -38,6 +47,79 @@ class ListVideo:
 
 class ComponentsVideo:
     pass
+
+
+class TempVideoLifetimeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "intermediate.mkv"
+        self.info = video_io.VideoInfo(64, 48, 2, Fraction(24))
+        api = SimpleNamespace(VideoFromFile=FileVideo, VideoFromList=ListVideo)
+        for patcher in (patch.object(video_io, "_api", return_value=api),
+                        patch.object(video_io, "temp_video_path", return_value=self.path),
+                        patch.object(video_io, "write_video", side_effect=self.write_stub)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def write_stub(path, frames, info, audio):
+        path.write_bytes(b"encoded video")
+
+    def test_cached_video_and_derived_views_keep_file_alive(self):
+        video = video_io.write_temp_video((), self.info)
+        cache = {"output": video}
+        view = video.as_trimmed()
+        cropped = view.as_cropped()
+        copied = copy.deepcopy(cropped)
+        timeline = ListVideo([cropped])
+        self.assertIsInstance(video.get_stream_source(), str)
+        self.assertIs(video.get_stream_source(), copied.get_stream_source())
+        del video, view, cropped
+        gc.collect()
+        self.assertTrue(self.path.exists())
+        cache.clear()
+        del timeline
+        gc.collect()
+        self.assertTrue(self.path.exists())
+        del copied
+        gc.collect()
+        self.assertFalse(self.path.exists())
+
+    def test_persistent_video_is_not_owned(self):
+        self.path.write_bytes(b"session master")
+        video = video_io.file_video(self.path, self.info)
+        del video
+        gc.collect()
+        self.assertEqual(self.path.read_bytes(), b"session master")
+
+    def test_encode_or_video_construction_failure_removes_intermediate(self):
+        def fail(path, *args):
+            path.write_bytes(b"unfinished")
+            raise RuntimeError("encode failed")
+        with patch.object(video_io, "write_video", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "encode failed"):
+                video_io.write_temp_video((), self.info)
+        self.assertFalse(self.path.exists())
+        with patch.object(video_io, "file_video", side_effect=RuntimeError("wrapper failed")):
+            with self.assertRaisesRegex(RuntimeError, "wrapper failed"):
+                video_io.write_temp_video((), self.info)
+        self.assertFalse(self.path.exists())
+
+    def test_locked_file_removal_retried_without_deleting_live_files(self):
+        video = video_io.write_temp_video((), self.info)
+        other = self.root / "still-live.mkv"
+        other.write_bytes(b"live video")
+        with patch.object(Path, "unlink", side_effect=PermissionError("locked")):
+            del video
+            gc.collect()
+        self.assertTrue(self.path.exists())
+        self.assertIn(self.path, video_io._pending_temp_cleanup)
+        video_io._retry_temp_cleanup()
+        self.assertFalse(self.path.exists())
+        self.assertNotIn(self.path, video_io._pending_temp_cleanup)
+        self.assertTrue(other.exists())
 
 
 @unittest.skipUnless(HAS_VIDEO, "Requires PyAV and PyTorch")
@@ -67,6 +149,17 @@ class VideoTests(unittest.TestCase):
         video_io.write_video(preview, video_io.iter_frames(video), info, audio, preview=True)
         with av.open(str(preview)) as container:
             self.assertEqual(len(list(container.decode(video=0))), 5)
+
+    def test_managed_video_path_is_readable_by_pyav(self):
+        path = self.root / "intermediate.mkv"
+        info = video_io.VideoInfo(64, 48, 2, Fraction(24))
+        with patch.object(video_io, "temp_video_path", return_value=path):
+            video = video_io.write_temp_video(iter(torch.zeros(2, 48, 64, 3)), info)
+        with av.open(video.get_stream_source()) as container:
+            self.assertEqual(len(list(container.decode(video=0))), 2)
+        del video
+        gc.collect()
+        self.assertFalse(path.exists())
 
     def test_failed_write_does_not_publish(self):
         path = self.root / "broken.mkv"

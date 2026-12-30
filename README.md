@@ -57,7 +57,7 @@ sessions/
       timeline-<take-id>.mp4
 ```
 
-Session masters are immutable FFV1 RGB16 (no chroma subsampling), with uncompressed PCM float32 audio when present. Encoding is lossless after the initial normalized float-to-16-bit RGB quantization. Preview files do not replace the masters. Removed takes remain on disk to preserve alternate branches. Intermediate outputs from standalone streaming nodes use ComfyUI's temporary directory.
+Session masters are immutable FFV1 RGB16 (no chroma subsampling), with uncompressed PCM float32 audio when present. Encoding is lossless after the initial normalized float-to-16-bit RGB quantization. Preview files do not replace the masters. Removed takes remain on disk to preserve alternate branches. Intermediate outputs from Image Batch to Disk Video, RelayVSR Streaming Decode and Video Film Grain use ComfyUI's temporary directory (`temp/techzilla/`). Each intermediate is removed when its last managed source reference is released, including cached VIDEO values and native trimmed/cropped views; clearing or replacing a cache entry only frees the file if nothing else references it. Pending encodes are removed on failure. Temporarily locked files are retried on later writes and cleanup at process exit; ComfyUI handles its temp directory on startup. Session masters, previews and exported videos are not affected. Third-party nodes that keep only a separately converted plain filename must keep the original VIDEO/source alive while they use it.
 
 ### Compatibility and limitations
 

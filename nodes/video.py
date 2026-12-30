@@ -1,8 +1,7 @@
 """VIDEO adapters and independent streaming postprocessing nodes."""
 
 from ..core.video_io import (
-    VideoInfo, audio_for_video, file_video, iter_frames, rate, temp_video_path,
-    video_info, write_video,
+    VideoInfo, audio_for_video, iter_frames, rate, video_info, write_temp_video,
 )
 
 
@@ -28,9 +27,7 @@ class ImageBatchToDiskVideo:
             raise ValueError("Expected an RGB IMAGE batch")
         n, h, w, _ = images.shape
         info = VideoInfo(w, h, n, rate(fps))
-        path = temp_video_path()
-        write_video(path, iter(images), info, audio)
-        return (file_video(path, info),)
+        return (write_temp_video(iter(images), info, audio),)
 
 
 class VideoFilmGrain:
@@ -64,6 +61,4 @@ class VideoFilmGrain:
                 chroma = torch.randn((h, w, 3), generator=generator, dtype=torch.float32)
                 grain = mono * (1.0 - saturation_mix) + chroma * saturation_mix
                 yield (frame + strength * grain).clamp(0, 1)
-        path = temp_video_path()
-        write_video(path, processed(), info, audio)
-        return (file_video(path, info),)
+        return (write_temp_video(processed(), info, audio),)

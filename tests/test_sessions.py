@@ -1,3 +1,5 @@
+import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,14 +14,14 @@ class SessionTests(unittest.TestCase):
         self.store = SessionStore(self.temp.name)
         self.session = self.store.create("Test session")
 
-    def append(self, session=None, frames=12):
+    def append(self, session=None, frames=12, metadata=None):
         session = session or self.store.active()
         stage = self.store.stage(session["id"])
         stage.write_bytes(b"completed media")
         return self.store.append(self.store.token(session), stage, {
             "width": 64, "height": 48, "frames": frames, "fps": 24,
             "audio_rate": None, "audio_channels": None,
-        })
+        }, metadata)
 
     def test_persist_undo_redo_and_branch(self):
         first, a = self.append()
@@ -38,6 +40,32 @@ class SessionTests(unittest.TestCase):
         chosen = self.store.use_take(b["id"])
         self.assertEqual([t["id"] for t in self.store.timeline(chosen)], [a["id"], b["id"]])
         self.assertEqual(self.store.view()["active"]["duration"], 1.0)
+
+    def test_nonfinite_prompt_metadata_does_not_discard_take(self):
+        prompt = {"123": {"inputs": {"values": [1.25, float("nan"), float("inf"), float("-inf"), {"seed": 42}]}}}
+        session, take = self.append(metadata={"notes": "Keep this take", "prompt": prompt})
+        saved = self.store.load(session["id"])
+        values = saved["takes"][take["id"]]["metadata"]["prompt"]["123"]["inputs"]["values"]
+        self.assertEqual(values, [1.25, None, None, None, {"seed": 42}])
+        self.assertTrue(math.isnan(prompt["123"]["inputs"]["values"][1]))
+        self.assertEqual(saved["head"], take["id"])
+        self.assertTrue(self.store.segment_path(session["id"], take["id"]).is_file())
+        manifest = self.store._manifest(session["id"]).read_text(encoding="utf-8")
+        def reject_constant(value):
+            self.fail(f"Nonstandard JSON constant: {value}")
+        json.loads(manifest, parse_constant=reject_constant)
+
+    def test_unserializable_optional_prompt_does_not_discard_take(self):
+        prompt = {}
+        prompt["cycle"] = prompt
+        with self.assertLogs("core.session_store", level="WARNING"):
+            session, take = self.append(metadata={"notes": "Still save", "prompt": prompt})
+        saved = self.store.load(session["id"])
+        metadata = saved["takes"][take["id"]]["metadata"]
+        self.assertEqual(metadata["notes"], "Still save")
+        self.assertIsNone(metadata["prompt"])
+        self.assertEqual(saved["head"], take["id"])
+        self.assertTrue(self.store.segment_path(session["id"], take["id"]).is_file())
 
     def test_stale_append_cannot_mutate_timeline(self):
         old = self.store.active()

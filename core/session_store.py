@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -35,7 +36,7 @@ def _write_json(path: Path, data: dict) -> None:
     temporary = path.parent / (f".{path.name}.{_new_id()}.tmp")
     try:
         with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(data, stream, indent=2, ensure_ascii=False, allow_nan=False)
+            json.dump(data, stream, indent=2, ensure_ascii=True, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -47,6 +48,31 @@ def _write_json(path: Path, data: dict) -> None:
 def _read_json(path: Path) -> dict:
     with path.open(encoding="utf-8") as stream:
         return json.load(stream)
+
+
+def _normalize_metadata(metadata: dict | None) -> dict:
+    """Snapshot optional prompt metadata without allowing invalid JSON in the manifest.
+
+    ComfyUI can put NaN and infinities in otherwise valid prompt data. Replace
+    those sentinel values (and non-JSON objects) with null in the snapshot only.
+    A malformed optional metadata object must not discard an encoded take.
+    """
+    if not metadata:
+        return {}
+    try:
+        encoded = json.dumps(metadata, allow_nan=True, default=lambda _: None)
+        return json.loads(encoded, parse_constant=lambda _: None)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        logging.getLogger(__name__).warning(
+            "Could not serialize take metadata; retaining the video without its prompt",
+            exc_info=True,
+        )
+        notes = metadata.get("notes", "")
+        return {
+            "notes": notes if isinstance(notes, str) else "",
+            "prompt": None,
+            "metadata_warning": "Prompt metadata could not be serialized",
+        }
 
 
 class SessionStore:
@@ -182,7 +208,7 @@ class SessionStore:
                 "frames": frames, "width": width, "height": height,
                 "fps": session["fps"], "created_at": time.time(),
                 "audio_rate": info.get("audio_rate"), "audio_channels": info.get("audio_channels"),
-                "metadata": metadata or {},
+                "metadata": _normalize_metadata(metadata),
             }
             # All audible takes must share a sample rate and layout. Missing audio is
             # represented by silence on read, so it never shifts the timeline.

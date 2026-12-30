@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-techzillanodes"
-version = "0.0.1"
+version = "0.1.0"
 description = "Custom ComfyUI nodes for memory-efficient video processing and workflow utilities."
 requires-python = ">=3.10"
 dependencies = []

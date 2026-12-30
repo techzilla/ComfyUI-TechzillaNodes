@@ -1,6 +1,6 @@
 # ComfyUI-TechzillaNodes
 
-A custom node collection for ComfyUI, focused initially on memory-efficient video processing and persistent video generation sessions.
+Custom ComfyUI nodes for memory-efficient video processing and persistent video-generation sessions.
 
 ## Installation
 
@@ -10,44 +10,77 @@ From the ComfyUI directory:
 git clone https://github.com/techzilla/ComfyUI-TechzillaNodes.git custom_nodes/ComfyUI-TechzillaNodes
 ```
 
-Restart ComfyUI. The repository directory is the custom node package; no additional nesting, editable installation, or separate Python environment is needed. If dependencies are added later, install them using ComfyUI's own Python interpreter.
+Restart ComfyUI. If already installed, run `git pull` inside the custom-node directory and restart.
 
-## Status
+Use a recent ComfyUI build with native `VIDEO`, RelayVSR and the RelayVSR Flash VAE support. PyTorch, NumPy, PyAV and aiohttp are provided by ComfyUI; do not install a separate PyTorch build into its environment.
 
-This is the initial package scaffold. It loads without adding nodes yet. The planned nodes and session workflow are not implemented.
+## Nodes
 
-## Planned nodes
+| Node | Inputs | Output / effect |
+| --- | --- | --- |
+| Video Session Context | Tail frames | Last image, motion frames, audio tail, continuation flags and session revision token |
+| Video Session Append | `IMAGE`, session token, optional `AUDIO` | Commit the generated segment to the active session |
+| Video Session Output | Active session | Native disk-backed `VIDEO` timeline |
+| Image Batch to Disk Video | `IMAGE`, FPS, optional `AUDIO` | FFV1 RGB16 disk-backed `VIDEO` |
+| RelayVSR Video Conditioning | RelayVSR `MODEL`, `VIDEO` | Keyframe conditioning and empty `LATENT` |
+| RelayVSR Streaming Decode | Flash `VAE`, sampled `LATENT`, original `VIDEO` | Upscaled disk-backed `VIDEO` |
+| Video Film Grain | `VIDEO`, strength, saturation mix, seed | Disk-backed `VIDEO` with seeded Gaussian grain |
 
-| Node | Purpose |
-| --- | --- |
-| Video Session Context | Retrieve the active session's continuation frames and audio |
-| Video Session Append | Append a newly generated segment to the active session |
-| Video Session Output | Return the accumulated sequence as a disk-backed `VIDEO` |
-| Image Batch to Disk Video | Convert an `IMAGE` batch to a disk-backed `VIDEO` |
-| RelayVSR Video Conditioning | Extract source keyframes and prepare conditioning and latents |
-| RelayVSR Streaming Decode | Decode RelayVSR latents with incremental source-frame reads and disk-backed output |
-| Video Film Grain | Apply film grain incrementally to a video |
+Find these nodes under **Techzilla** in ComfyUI.
 
-## Planned frontend features
+## Video sessions
 
-- Persistent active session selection.
-- New and open session actions.
-- Undo, redo, and alternative takes.
-- Branching segment history and video previews.
+Open the **Video Sessions** sidebar. Create or open a session once; the server remembers the selection. Queue the generation workflow to append the next segment. The active timeline is the accepted sequence; undo, redo and selecting alternative takes change the timeline without deleting any generated files. Individual takes and the accumulated timeline can be previewed as on-demand MP4s.
 
-The session workflow will generate and store native-resolution segments independently of final rendering. Final rendering will consume the completed sequence, optionally run RelayVSR and film grain, and use ComfyUI's native video export.
+The intended operation is two workflows:
+
+1. **Generate:** Connect Video Session Context to the normal/continuation conditioning logic of your H3 workflow. Use its last frame and motion/audio references for continuation, and its boolean flags to select the corresponding branches. Wire the native-resolution decoded `IMAGE`, generated `AUDIO` and session token into Video Session Append. Leave boundary-frame trimming enabled when H3 anchors the new segment on the previous final frame. Do not apply RelayVSR or grain during generation.
+2. **Render:** Open [Session_Render_RelayVSR.json](workflows/Session_Render_RelayVSR.json) in ComfyUI. It retrieves the same active session, optionally uses RelayVSR with a stock KSampler (one step, CFG 1) and applies final grain before native Save Video. The supplied render workflow uses matching 2× RelayVSR INT8 and Flash VAE filenames; select the corresponding installed 2× or 4× pair. Choose MP4/H.264 in the native export node.
+
+A new session first generates without continuation references. Every successful subsequent generation adds the requested duration, subject to H3 frame-count rounding and the shared boundary-frame trim. Keep native resolution, frame rate (24 FPS) and audio layout consistent within a session.
+
+The append node checks the captured session revision both before encoding and at commit. Changing sessions or the active branch while a generation runs causes a stale-context error rather than appending to the wrong timeline.
+
+### Storage
+
+Sessions are stored under `ComfyUI/output/techzilla/sessions/` (or the configured ComfyUI output directory), not inside this repository:
+
+```text
+sessions/
+  active.json
+  <session-id>/
+    session.json
+    segments/
+      <take-id>.mkv
+    previews/
+      take-<take-id>.mp4
+      timeline-<take-id>.mp4
+```
+
+Session masters are immutable FFV1 RGB16 (no chroma subsampling), with uncompressed PCM float32 audio when present. Encoding is lossless after the initial normalized float-to-16-bit RGB quantization. Preview files do not replace the masters. Removed takes remain on disk to preserve alternate branches. Intermediate outputs from standalone streaming nodes use ComfyUI's temporary directory.
+
+### Compatibility and limitations
+
+- No core ComfyUI changes or custom sampler are required. The RelayVSR adapter calls the installed RelayFlash decoder's keyframe and per-frame methods, preserving the shared boundary windows.
+- For existing native file videos, the reader uses ComfyUI's incremental decoder where available. It recognizes the proposed `decode_chunked()` API when present; until it lands, an internal compatibility path is used for current native file videos.
+- Session rendering stores the sparse RelayVSR keyframes and latent tensor in memory; diffusion sampling of extremely long videos is not chunked. The output decoder and grain do not allocate a complete upscaled frame tensor.
+- The initial H3 `IMAGE` output is still materialized. Session generation bounds that allocation by segment duration.
+- The session is single-server/global, not a multi-user project manager. Sessions have no automatic deletion policy; long FFV1 masters and saved alternatives may consume substantial disk space.
+- RGB SDR input is supported. Alpha, HDR, and mixed-rate arbitrary video lists are not supported. The initial film-grain filter and fading join-luminance correction are independent implementations, not exact Lokken replacements.
+- The included tests exercise actual PyAV FFV1 and PCM I/O, timeline operations, and RelayFlash window ordering with a synthetic decoder. Full ComfyUI frontend integration and released RelayVSR CUDA checkpoint parity remain to be validated on a target installation.
 
 ## Development
 
-- `__init__.py`: ComfyUI package entry point.
-- `nodes/`: node registration and implementations.
-- `core/`: shared video I/O, session storage and timeline logic.
-- `web/`: frontend extension source.
+- `nodes/`: ComfyUI nodes and registrations.
+- `core/`: video I/O, session store, timeline, RelayFlash adapter and API routes.
+- `web/`: session sidebar.
 - `workflows/`: example workflows.
 - `tests/`: automated tests.
 
-Run the scaffold smoke test from the repository root:
+From the repository root:
 
 ```sh
-python -m unittest discover -s tests
+python -m unittest discover -s tests -v
 ```
+
+PyAV/PyTorch-dependent tests are skipped if those dependencies are unavailable.

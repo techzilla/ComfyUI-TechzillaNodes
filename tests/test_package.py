@@ -20,6 +20,8 @@ class PackageLayoutTests(unittest.TestCase):
         try:
             spec.loader.exec_module(module)
             self.assertIsInstance(module.NODE_CLASS_MAPPINGS, dict)
+            self.assertEqual(len(module.NODE_CLASS_MAPPINGS), 7)
+            self.assertEqual(set(module.NODE_CLASS_MAPPINGS), set(module.NODE_DISPLAY_NAME_MAPPINGS))
             self.assertIsInstance(module.NODE_DISPLAY_NAME_MAPPINGS, dict)
             self.assertTrue((root / module.WEB_DIRECTORY).is_dir())
         finally:

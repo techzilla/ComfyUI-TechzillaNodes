@@ -1,2 +1,2 @@
-# No additional dependencies for the initial scaffold.
-# Install future dependencies in the Python environment used by ComfyUI.
+# Use the PyTorch, NumPy, PyAV and aiohttp provided by ComfyUI.
+# No additional dependencies are required.

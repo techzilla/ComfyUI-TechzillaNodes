@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 import atexit
 import contextlib
@@ -46,8 +47,11 @@ def _api():
     return InputImpl
 
 
-def file_video(path: str | Path, info: VideoInfo):
-    video = _api().VideoFromFile(path if isinstance(path, str) else str(path))
+def file_video(path: str | Path, info: VideoInfo, *, lease=None):
+    base = _api().VideoFromFile
+    video = (_managed_video_type(base) if lease is not None else base)(str(path))
+    if lease is not None:
+        video._techzilla_lease = lease
     # Native objects retain normal VIDEO semantics. The hints avoid rescanning
     # files we have just written and select their exact RGB16 read path.
     video._techzilla_info = info
@@ -99,25 +103,47 @@ def _retry_temp_cleanup():
 atexit.register(_retry_temp_cleanup)
 
 
-class _TemporaryVideoSource(str):
-    """A native file-path string whose final reference owns the temporary file.
+class _TemporaryVideoLease:
+    """Own one temporary file independently of the filename passed to PyAV."""
 
-    VideoFromFile retains its source string. Native trimmed/cropped views reuse
-    that same source, so deleting the original VIDEO cannot invalidate a view.
-    A plain str copied out by a third-party node does not carry this ownership.
-    """
-
-    def __new__(cls, path: Path):
-        source = super().__new__(cls, str(path))
-        # The callback must not hold a reference to source itself.
-        source._cleanup = weakref.finalize(source, _delete_temp_video, Path(path))
-        return source
+    def __init__(self, path: Path):
+        self._cleanup = weakref.finalize(self, _delete_temp_video, Path(path))
 
     def __copy__(self):
         return self
 
     def __deepcopy__(self, memo):
         return self
+
+
+@lru_cache(maxsize=None)
+def _managed_video_type(base):
+    """Extend the native file VIDEO without changing its source-string type."""
+
+    class ManagedVideoFromFile(base):
+        __slots__ = ()  # Preserve the layout of ComfyUI's Python VideoFromFile.
+
+        def _retain_view(self, view):
+            if view is None or view is self:
+                return view
+            # Native trim/crop constructors return a new VideoFromFile with all
+            # their timing/crop state already populated. Preserve that exact
+            # state and adopt the view into the same managed class. In particular,
+            # do not copy the untrimmed frame-count hint to transformed views.
+            if type(view) is base:
+                view.__class__ = type(self)
+            if not isinstance(view, ManagedVideoFromFile):
+                raise TypeError("Native video view is not a compatible file VIDEO")
+            view._techzilla_lease = self._techzilla_lease
+            return view
+
+        def as_trimmed(self, *args, **kwargs):
+            return self._retain_view(super().as_trimmed(*args, **kwargs))
+
+        def as_cropped(self, *args, **kwargs):
+            return self._retain_view(super().as_cropped(*args, **kwargs))
+
+    return ManagedVideoFromFile
 
 
 def temp_video_path() -> Path:
@@ -132,15 +158,12 @@ def write_temp_video(frames, info: VideoInfo, audio=None):
     """Encode an owned temporary VIDEO; cached native references keep it alive."""
     _retry_temp_cleanup()
     path = temp_video_path()
-    source = _TemporaryVideoSource(path)
+    lease = _TemporaryVideoLease(path)
     try:
         write_video(path, frames, info, audio)
-        video = file_video(source, info)
-        if video.get_stream_source() is not source:
-            raise RuntimeError("Native VideoFromFile did not preserve its managed source path")
-        return video
+        return file_video(path, info, lease=lease)
     except BaseException:
-        source._cleanup()
+        lease._cleanup()
         raise
 
 
@@ -225,7 +248,8 @@ def iter_frames(video):
             check_interrupt()
             yield frame.detach().float().cpu()
         return
-    if type(video) is api.VideoFromFile and hasattr(video, "_decode_frames"):
+    if (type(video) in (api.VideoFromFile, _managed_video_type(api.VideoFromFile))
+            and hasattr(video, "_decode_frames")):
         # Reuse ComfyUI's current decoder for trim, crop, rotation and color conversion.
         # The private method is a compatibility bridge until decode_chunked lands.
         import av

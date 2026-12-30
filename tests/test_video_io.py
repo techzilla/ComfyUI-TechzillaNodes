@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import copy
 import gc
 import unittest
+
+import numpy as np
 from unittest.mock import patch
 
 from core.session_store import SessionStore
@@ -12,14 +14,21 @@ from core import video_io, timeline
 
 try:
     import av
+    HAS_AV = True
+except ImportError:
+    HAS_AV = False
+try:
     import torch
-    HAS_VIDEO = True
+    HAS_VIDEO = HAS_AV
 except ImportError:
     HAS_VIDEO = False
 
 
 class FileVideo:
     def __init__(self, path):
+        # Some PyAV builds reject str subclasses in Container.__cinit__.
+        if type(path) is not str:
+            raise TypeError("Expected exact str")
         self.path = path
 
     def get_stream_source(self):
@@ -74,8 +83,10 @@ class TempVideoLifetimeTests(unittest.TestCase):
         cropped = view.as_cropped()
         copied = copy.deepcopy(cropped)
         timeline = ListVideo([cropped])
-        self.assertIsInstance(video.get_stream_source(), str)
-        self.assertIs(video.get_stream_source(), copied.get_stream_source())
+        self.assertIs(type(video.get_stream_source()), str)
+        self.assertEqual(video.get_stream_source(), copied.get_stream_source())
+        self.assertIs(video._techzilla_lease, copied._techzilla_lease)
+        self.assertFalse(hasattr(cropped, "_techzilla_info"))
         del video, view, cropped
         gc.collect()
         self.assertTrue(self.path.exists())
@@ -122,6 +133,30 @@ class TempVideoLifetimeTests(unittest.TestCase):
         self.assertTrue(other.exists())
 
 
+@unittest.skipUnless(HAS_AV, "Requires PyAV")
+class NativePathTests(unittest.TestCase):
+    def test_managed_video_path_is_readable_by_pyav(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "intermediate.mkv"
+            info = video_io.VideoInfo(64, 48, 2, Fraction(24))
+            frames = np.zeros((2, 48, 64, 3), dtype=np.float32)
+            with patch.object(video_io, "temp_video_path", return_value=path), \
+                 patch.object(video_io, "_api", return_value=SimpleNamespace(VideoFromFile=FileVideo)):
+                video = video_io.write_temp_video(iter(frames), info)
+                self.assertIs(type(video.get_stream_source()), str)
+                with av.open(video.get_stream_source(), mode="r") as container:
+                    self.assertEqual(len(list(container.decode(video=0))), 2)
+                self.assertIsNone(video_io.read_file_audio(video))
+                view = video.as_trimmed()
+                del video
+                gc.collect()
+                with av.open(view.get_stream_source(), mode="r") as container:
+                    self.assertEqual(len(list(container.decode(video=0))), 2)
+                del view
+                gc.collect()
+                self.assertFalse(path.exists())
+
+
 @unittest.skipUnless(HAS_VIDEO, "Requires PyAV and PyTorch")
 class VideoTests(unittest.TestCase):
     def setUp(self):
@@ -149,17 +184,6 @@ class VideoTests(unittest.TestCase):
         video_io.write_video(preview, video_io.iter_frames(video), info, audio, preview=True)
         with av.open(str(preview)) as container:
             self.assertEqual(len(list(container.decode(video=0))), 5)
-
-    def test_managed_video_path_is_readable_by_pyav(self):
-        path = self.root / "intermediate.mkv"
-        info = video_io.VideoInfo(64, 48, 2, Fraction(24))
-        with patch.object(video_io, "temp_video_path", return_value=path):
-            video = video_io.write_temp_video(iter(torch.zeros(2, 48, 64, 3)), info)
-        with av.open(video.get_stream_source()) as container:
-            self.assertEqual(len(list(container.decode(video=0))), 2)
-        del video
-        gc.collect()
-        self.assertFalse(path.exists())
 
     def test_failed_write_does_not_publish(self):
         path = self.root / "broken.mkv"

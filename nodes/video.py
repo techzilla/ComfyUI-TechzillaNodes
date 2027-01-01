@@ -1,8 +1,11 @@
 """VIDEO adapters and independent streaming postprocessing nodes."""
 
 from ..core.video_io import (
-    VideoInfo, audio_for_video, iter_frames, rate, video_info, write_temp_video,
+    VideoInfo, rate, write_temp_video,
 )
+
+
+from ..core.film_grain import lazy_grain_video
 
 
 class ImageBatchToDiskVideo:
@@ -35,7 +38,7 @@ class VideoFilmGrain:
     RETURN_TYPES = ("VIDEO",)
     RETURN_NAMES = ("video",)
     FUNCTION = "apply"
-    DESCRIPTION = "Apply seeded Gaussian film grain per frame and write a lossless RGB16 intermediate."
+    DESCRIPTION = "Apply seeded Gaussian film grain lazily during video export."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -47,18 +50,6 @@ class VideoFilmGrain:
         }}
 
     def apply(self, video, strength, saturation_mix, seed):
-        import torch
-
         if strength == 0:
             return (video,)
-        info = video_info(video)
-        audio = audio_for_video(video, info)
-        generator = torch.Generator(device="cpu").manual_seed(int(seed))
-        def processed():
-            for frame in iter_frames(video):
-                h, w, _ = frame.shape
-                mono = torch.randn((h, w, 1), generator=generator, dtype=torch.float32)
-                chroma = torch.randn((h, w, 3), generator=generator, dtype=torch.float32)
-                grain = mono * (1.0 - saturation_mix) + chroma * saturation_mix
-                yield (frame + strength * grain).clamp(0, 1)
-        return (write_temp_video(processed(), info, audio),)
+        return (lazy_grain_video(video, strength, saturation_mix, seed),)

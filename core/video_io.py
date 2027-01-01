@@ -9,8 +9,10 @@ from pathlib import Path
 import atexit
 import contextlib
 import logging
+import json
 import math
 import threading
+from time import perf_counter
 import uuid
 import weakref
 
@@ -214,6 +216,10 @@ def iter_project_frames(path):
 
 def iter_frames(video):
     """Yield CPU RGB float32 HWC tensors, never materialize an unknown VIDEO."""
+    private_iter = getattr(video, "_techzilla_iter_frames", None)
+    if callable(private_iter):
+        yield from private_iter()
+        return
     api = _api()
     if isinstance(video, api.VideoFromList):
         first = rate(video.videos[0].get_frame_rate())
@@ -398,38 +404,84 @@ def audio_for_video(video, info=None):
     raise TypeError("VIDEO does not expose a supported audio-only reader")
 
 
-def write_video(path, frames, info: VideoInfo, audio=None, *, preview=False):
-    """Incrementally encode normalized RGB frames and PCM audio (AAC in previews).
+def h264_export_options(info, *, bit_depth=None, crf=None, preset=None,
+                        chroma_subsampling=None, metadata=None):
+    """Resolve the native MP4/H.264 settings supported by our SDR writer.
+
+    Unhandled requests go through the native exporter on a lazy FFV1 file.
+    Preserve the original RGB16 intermediate's depth as far as x264 supports.
+    """
+    import av
+
+    subsampling = chroma_subsampling or "420"
+    if subsampling not in ("420", "422", "444"):
+        return None
+    if (subsampling in ("420", "422") and info.width % 2
+            or subsampling == "420" and info.height % 2):
+        return None
+    try:
+        formats = av.codec.Codec("libx264", "w").video_formats
+    except (ValueError, RuntimeError):
+        return None
+    if not formats:
+        return None
+    candidates = {
+        f.components[0].bits: f.name for f in formats
+        if f.name.startswith("yuv" + subsampling + "p") and f.name.endswith(("p", "le"))
+    }
+    if not candidates:
+        return None
+    depth = 16 if bit_depth is None else bit_depth
+    selected = max((n for n in candidates if n <= depth), default=min(candidates))
+    options = {"crf": str(18 if crf is None else crf)}
+    if preset is not None:
+        options["preset"] = preset
+    return {"pix_fmt": candidates[selected], "options": options, "metadata": metadata}
+
+
+def write_video(path, frames, info: VideoInfo, audio=None, *, preview=False, export=None):
+    """Incrementally encode normalized RGB frames and PCM audio (AAC in MP4).
 
     The master is FFV1 RGB16: lossless after initial float-to-uint16 quantization.
     Use a sibling staging path so incomplete files cannot become visible.
     """
     import av
 
+    if preview and export is not None:
+        raise ValueError("Preview and final export are mutually exclusive")
+    compressed = preview or export is not None
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.parent / f".{path.stem}-{uuid.uuid4().hex}.part{path.suffix}"
     waveform, sr = audio_array(audio, info.frames, info.fps)
     count = 0
     layout = None
+    start_time = perf_counter()
     try:
-        with av.open(str(pending), mode="w", format="mp4" if preview else "matroska",
-                     options={"movflags": "+faststart"} if preview else {}) as output:
-            video_stream = output.add_stream("libx264" if preview else "ffv1", rate=info.fps)
+        with av.open(str(pending), mode="w", format="mp4" if compressed else "matroska",
+                     options={"movflags": "use_metadata_tags+faststart"} if export is not None
+                     else {"movflags": "+faststart"} if preview else {}) as output:
+            if export is not None:
+                for key, value in (export["metadata"] or {}).items():
+                    output.metadata[key] = value if isinstance(value, str) else json.dumps(value)
+            video_stream = output.add_stream("libx264" if compressed else "ffv1", rate=info.fps)
             video_stream.codec_context.width = info.width
             video_stream.codec_context.height = info.height
             if preview and (info.width % 2 or info.height % 2):
                 raise ValueError("H.264 preview requires even frame dimensions")
-            video_stream.codec_context.pix_fmt = "yuv420p" if preview else "gbrp16le"
-            video_stream.codec_context.options = {"crf": "20", "preset": "veryfast"} if preview else {"level": "3", "slicecrc": "1"}
+            video_stream.codec_context.pix_fmt = (
+                export["pix_fmt"] if export is not None else "yuv420p" if preview else "gbrp16le")
+            video_stream.codec_context.options = (
+                export["options"] if export is not None else
+                {"crf": "20", "preset": "veryfast"} if preview else {"level": "3", "slicecrc": "1"})
             video_stream.codec_context.color_primaries = 1
             video_stream.codec_context.color_trc = 13
-            video_stream.codec_context.colorspace = 1 if preview else 0
-            video_stream.codec_context.color_range = 1 if preview else 2
+            video_stream.codec_context.colorspace = 1 if compressed else 0
+            video_stream.codec_context.color_range = 1 if compressed else 2
             audio_stream = None
             if waveform is not None:
                 layout = {1: "mono", 2: "stereo", 6: "5.1"}[waveform.shape[0]]
-                audio_stream = output.add_stream("aac" if preview else "pcm_f32le", rate=sr, layout=layout)
+                audio_stream = output.add_stream("aac" if compressed else "pcm_f32le", rate=sr, layout=layout)
             audio_cursor = 0
 
             def write_audio_until(end):
@@ -439,7 +491,7 @@ def write_video(path, frames, info: VideoInfo, audio=None, *, preview=False):
                 while audio_cursor < end:
                     stop = min(end, audio_cursor + 4096)
                     plane = waveform[:, audio_cursor:stop]
-                    if preview:
+                    if compressed:
                         audio_frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(plane), format="fltp", layout=layout)
                     else:
                         audio_frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(plane.T.reshape(1, -1)), format="flt", layout=layout)
@@ -449,6 +501,13 @@ def write_video(path, frames, info: VideoInfo, audio=None, *, preview=False):
                     output.mux(audio_stream.encode(audio_frame))
                     audio_cursor = stop
 
+            progress = None
+            if export is not None:
+                try:
+                    from comfy.utils import ProgressBar
+                    progress = ProgressBar(info.frames)
+                except ImportError:
+                    pass
             for count, rgb in enumerate(frames, 1):
                 check_interrupt()
                 if count > info.frames:
@@ -462,16 +521,23 @@ def write_video(path, frames, info: VideoInfo, audio=None, *, preview=False):
                     avframe = avframe.reformat(format="yuv420p", dst_colorspace="ITU709")
                 else:
                     pixels = np.rint(np.clip(image, 0, 1) * 65535).astype(np.uint16)
-                    avframe = av.VideoFrame.from_ndarray(pixels, format="rgb48le").reformat(format="gbrp16le")
+                    avframe = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
+                    if export is not None:
+                        avframe.color_range = 2
+                        avframe = avframe.reformat(format=export["pix_fmt"], dst_colorspace="ITU709")
+                    else:
+                        avframe = avframe.reformat(format="gbrp16le")
                 avframe.pts = count - 1
                 avframe.time_base = Fraction(1, 1) / info.fps
                 avframe.color_primaries = 1
                 avframe.color_trc = 13
-                avframe.colorspace = 1 if preview else 0
-                avframe.color_range = 1 if preview else 2
+                avframe.colorspace = 1 if compressed else 0
+                avframe.color_range = 1 if compressed else 2
                 output.mux(video_stream.encode(avframe))
                 if waveform is not None:
                     write_audio_until(min(waveform.shape[-1], samples_at(count, info.fps, sr)))
+                if progress is not None:
+                    progress.update(1)
             if count != info.frames:
                 raise ValueError(f"Expected {info.frames} frames, received {count}")
             output.mux(video_stream.encode(None))
@@ -479,6 +545,9 @@ def write_video(path, frames, info: VideoInfo, audio=None, *, preview=False):
                 write_audio_until(waveform.shape[-1])
                 output.mux(audio_stream.encode(None))
         pending.replace(path)
+        if export is not None:
+            logging.getLogger(__name__).info("Streaming MP4 export: %d frames in %.2fs",
+                                             count, perf_counter() - start_time)
     finally:
         pending.unlink(missing_ok=True)
         close = getattr(frames, "close", None)

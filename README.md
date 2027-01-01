@@ -24,7 +24,7 @@ Use a recent ComfyUI build with native `VIDEO`, RelayVSR and the RelayVSR Flash 
 | Image Batch to Disk Video | `IMAGE`, FPS, optional `AUDIO` | FFV1 RGB16 disk-backed `VIDEO` |
 | RelayVSR Video Conditioning | RelayVSR `MODEL`, `VIDEO` | Keyframe conditioning and empty `LATENT` |
 | RelayVSR Streaming Decode | Flash `VAE`, sampled `LATENT`, original `VIDEO` | Upscaled disk-backed `VIDEO` |
-| Video Film Grain | `VIDEO`, strength, saturation mix, seed | Disk-backed `VIDEO` with seeded Gaussian grain |
+| Video Film Grain | `VIDEO`, strength, saturation mix, seed | Lazy `VIDEO` with seeded Gaussian grain |
 
 Find these nodes under **Techzilla** in ComfyUI.
 
@@ -57,7 +57,7 @@ sessions/
       timeline-<take-id>.mp4
 ```
 
-Session masters are immutable FFV1 RGB16 (no chroma subsampling), with uncompressed PCM float32 audio when present. Encoding is lossless after the initial normalized float-to-16-bit RGB quantization. Preview files do not replace the masters. Removed takes remain on disk to preserve alternate branches. Intermediate outputs from Image Batch to Disk Video, RelayVSR Streaming Decode and Video Film Grain use ComfyUI's temporary directory (`temp/techzilla/`). Each intermediate is removed when its last managed VIDEO reference is released, including cached VIDEO values and native trimmed/cropped views; clearing or replacing a cache entry only frees the file if nothing else references it. Pending encodes are removed on failure. Temporarily locked files are retried on later writes and cleanup at process exit; ComfyUI handles its temp directory on startup. Session masters, previews and exported videos are not affected. Temporary VIDEO objects use normal filename strings for native ComfyUI and PyAV compatibility, with a shared ownership lease separate from the filename. Third-party nodes that retain only a filename string must keep the corresponding VIDEO object alive while they use it.
+Session masters are immutable FFV1 RGB16 (no chroma subsampling), with uncompressed PCM float32 audio when present. Encoding is lossless after the initial normalized float-to-16-bit RGB quantization. Preview files do not replace the masters. Removed takes remain on disk to preserve alternate branches. Intermediate outputs from Image Batch to Disk Video, RelayVSR Streaming Decode, and fallback materialization of Video Film Grain use ComfyUI's temporary directory (`temp/techzilla/`). Each intermediate is removed when its last managed VIDEO reference is released, including cached VIDEO values and native trimmed/cropped views; clearing or replacing a cache entry only frees the file if nothing else references it. Pending encodes are removed on failure. Temporarily locked files are retried on later writes and cleanup at process exit; ComfyUI handles its temp directory on startup. Session masters, previews and exported videos are not affected. Temporary VIDEO objects use normal filename strings for native ComfyUI and PyAV compatibility, with a shared ownership lease separate from the filename. Third-party nodes that retain only a filename string must keep the corresponding VIDEO object alive while they use it.
 
 ### Compatibility and limitations
 
@@ -65,6 +65,7 @@ Session masters are immutable FFV1 RGB16 (no chroma subsampling), with uncompres
 - For existing native file videos, the reader uses ComfyUI's incremental decoder where available. It recognizes the proposed `decode_chunked()` API when present; until it lands, an internal compatibility path is used for current native file videos.
 - Session rendering stores the sparse RelayVSR keyframes and latent tensor in memory; diffusion sampling of extremely long videos is not chunked. The output decoder and grain do not allocate a complete upscaled frame tensor.
 - The initial H3 `IMAGE` output is still materialized. Session generation bounds that allocation by segment duration.
+- Video Film Grain returns a lazy VIDEO adapter: native MP4/H.264 Save Video streams bounded batches through grain and directly into final encoding, preserving the source frame rate and audio. It uses CUDA when sufficient VRAM is available, otherwise CPU. Other export formats or consumers needing a concrete file/components use the existing lossless temporary-video fallback. Seeded grain is repeatable on the same processing device; CUDA and CPU random streams can differ. The console logs decode, grain and downstream times. Existing workflows require no edits.
 - The session is single-server/global, not a multi-user project manager. Sessions are retained until explicitly deleted; long FFV1 masters and saved alternatives may consume substantial disk space.
 - RGB SDR input is supported. Alpha, HDR, and mixed-rate arbitrary video lists are not supported. The initial film-grain filter and fading join-luminance correction are independent implementations, not exact Lokken replacements.
 - The included tests exercise actual PyAV FFV1 and PCM I/O, timeline operations, and RelayFlash window ordering with a synthetic decoder. Full ComfyUI frontend integration and released RelayVSR CUDA checkpoint parity remain to be validated on a target installation.
